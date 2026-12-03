@@ -1556,7 +1556,7 @@ def _apply_ranges(code: bytes, masked: bytes, ranges, snap_to_lines: bool = Fals
 #//==============================================below portremove with put expicit wire==================================
 import re
 
-def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserContext = None) -> bytes:
+def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserContext = None, global_port_db=None) -> bytes:
     if target_count <= 0:
         return code, False
 
@@ -1607,14 +1607,15 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
     PP_COND_RE = re.compile(rb'`(?:ifdef|ifndef|elsif|else|endif)\b')
 
     PORT_IF_RE = re.compile(
-        rb'(?:^|_)(?:if|mp|port|bus|io|probe|bfm|master|slave|mst|slv|pm|ps)(?:_|$)|vif|intf|interface|ifc', 
+        rb'(?:^|_)(?:if|mp|port|bus|io|probe|bfm|master|slave|mst|slv|pm|ps|link|channel|stream|source|sink|producer|consumer|initiator|target|requester|responder|controller|peripheral|monitor|host|device|tx|rx|transmitter|receiver|ingress|egress|client|server|upstream|downstream|frontend|backend|agent|home|snoop|command|completion)(?:_|$)|vif|intf|interface|ifc', 
         re.IGNORECASE
     )
 
     if_kws = [
         b'_if', b'if_', b'vif', b'_vif', b'vif_', 
         b'_ifc', b'ifc_', b'_intf', b'intf_', b'_interface', b'interface_', 
-        b'_io', b'io_', b'_bus', b'bus_', 
+        b'_io', b'io_', b'_bus', b'bus_', b'_link', b'link_',
+        b'_stream', b'stream_', b'_channel', b'channel_',
         b'_probe', b'probe_', b'_port', b'port_', b'_bfm', b'bfm_',
         b'_pm', b'pm_', b'_ps', b'ps_'
     ]
@@ -1735,46 +1736,11 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
     IDENT_AT_POS_RE = re.compile(rb'[a-zA-Z_]\w*')
     SUBROUTINE_KW_RE = re.compile(rb'\b(input|output|inout|ref|logic|int|bit|byte|shortint|longint|integer|void|real|shortreal|time)\b')
 
-    # INDEPENDENT LOOP & BLOCK SKIPPERS
-    gen_depth = 0
-    gen_start = -1
-    for m_gen in re.finditer(rb'\b(generate|endgenerate)\b', masked):
-        w = m_gen.group(1)
-        if w == b'generate':
-            if gen_depth == 0: gen_start = m_gen.start()
-            gen_depth += 1
-        else:
-            gen_depth -= 1
-            if gen_depth <= 0 and gen_start != -1:
-                protected_ranges.append((gen_start, m_gen.end()))
-                gen_start = -1
-                gen_depth = 0
-
-    scope_depth = 0
-    scope_start = -1
-    for m_scope in re.finditer(rb'\b(begin|end)\b', masked):
-        w = m_scope.group(1)
-        if w == b'begin':
-            if scope_depth == 0: scope_start = m_scope.start()
-            scope_depth += 1
-        else:
-            scope_depth -= 1
-            if scope_depth <= 0 and scope_start != -1:
-                protected_ranges.append((scope_start, m_scope.end()))
-                scope_start = -1
-                scope_depth = 0
-                
-    for m_loop in re.finditer(rb'\b(for|foreach|while)\b', masked):
-        start_idx = m_loop.start()
-        curr = _port_skip_ws(masked, m_loop.end())
-        if curr < len(masked) and masked[curr] == ord('('):
-            end_paren = _port_skip_balanced(masked, curr, ord('('), ord(')'))
-            if end_paren != -1:
-                next_semi = masked.find(b';', end_paren)
-                if next_semi != -1:
-                    chunk = masked[end_paren:next_semi]
-                    if b'begin' not in chunk:
-                        protected_ranges.append((start_idx, next_semi + 1))
+    # `_find_procedural_ranges` already shields functions, tasks, initial/always
+    # blocks, and other procedural code. Do not blanket-protect `generate`,
+    # `begin`/`end`, or `for` ranges here: those constructs also contain legal
+    # elaboration-time module instances, and protecting them made the remover
+    # silently skip GPU lanes and other generated hierarchy.
 
     n = len(masked)
 
@@ -1846,7 +1812,12 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
     # not picked up, but read from the raw text (masking preserves offsets).
     # =========================================================================
     _macro_defs = {}
-    for _md in re.finditer(rb'`define[ \t]+([A-Za-z_]\w*)', masked):
+    # Macro directives are deliberately blanked by `mask_unwanted_structures`,
+    # so scanning `masked` can never find a definition. Scan line-anchored raw
+    # source instead, rejecting candidates inside a block comment.
+    for _md in re.finditer(rb'(?m)^[ \t]*`define[ \t]+([A-Za-z_]\w*)', code):
+        if code.rfind(b'/*', 0, _md.start()) > code.rfind(b'*/', 0, _md.start()):
+            continue
         _p = _md.end()
         _params = None
         if code[_p:_p+1] == b'(':
@@ -1932,10 +1903,59 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
         return bytes(out_b)
 
     # =========================================================================
+    # MANDATORY ANSI `ref` PORTS DECLARED IN THIS FILE
+    # A module ref port is illegal when unconnected. Preserve named connections
+    # to locally visible ref formals while still removing ordinary input/output
+    # connections. (Cross-file ref formals remain unknowable without a global
+    # compiler database and are covered by the documented conservative limit.)
+    # =========================================================================
+    mandatory_ref_ports = {}
+    mandatory_ref_positions = {}
+    local_primitive_names = set(re.findall(
+        rb'\bprimitive\s+([A-Za-z_]\w*)', masked
+    ))
+    for _mh in re.finditer(rb'\b(?:module|macromodule)\s+([A-Za-z_]\w*)', masked):
+        _module_name = _mh.group(1)
+        _hp = _port_skip_ws(masked, _mh.end())
+        if _hp < n and masked[_hp] == HASH:
+            _hp = _port_skip_ws(masked, _hp + 1)
+            if _hp < n and masked[_hp] == LPAREN:
+                _he = _port_skip_balanced(masked, _hp, LPAREN, RPAREN)
+                if _he == -1:
+                    continue
+                _hp = _port_skip_ws(masked, _he + 1)
+        if _hp >= n or masked[_hp] != LPAREN:
+            continue
+        _he = _port_skip_balanced(masked, _hp, LPAREN, RPAREN)
+        if _he == -1:
+            continue
+        _active_ref = False
+        _refs = set()
+        for _formal_index, _formal in enumerate(_split_top_args(masked[_hp + 1:_he])):
+            if re.search(rb'\bref\b', _formal):
+                _active_ref = True
+            elif re.search(rb'\b(?:input|output|inout)\b', _formal):
+                _active_ref = False
+            if _active_ref:
+                _ids = re.findall(rb'(?:\\[^\s,()]+|[A-Za-z_]\w*)', _formal)
+                if _ids:
+                    _refs.add(_ids[-1])
+                    mandatory_ref_positions.setdefault(_module_name, set()).add(_formal_index)
+        if _refs:
+            mandatory_ref_ports[_module_name] = _refs
+
+    if global_port_db:
+        local_primitive_names.update(global_port_db.get('primitive_names', ()))
+        for _module_name, _refs in global_port_db.get('ref_ports', {}).items():
+            mandatory_ref_ports.setdefault(_module_name, set()).update(_refs)
+        for _module_name, _positions in global_port_db.get('ref_positions', {}).items():
+            mandatory_ref_positions.setdefault(_module_name, set()).update(_positions)
+
+    # =========================================================================
     # PHASE 0: HIGH-RELIABILITY INTERFACE HARVESTER
     # =========================================================================
     inst_to_type = set()
-    harvest_pattern = rb'\b([a-zA-Z_]\w*(?:_if|if_|vif|_ifc|ifc_|_intf|intf_|interface|_io|io_|_bus|bus_|_probe|probe_|_port|port_|_bfm|bfm_|_pm|pm_|_ps|ps_)\w*)\b'
+    harvest_pattern = rb'\b([a-zA-Z_]\w*(?:_if|if_|vif|_ifc|ifc_|_intf|intf_|interface|_io|io_|_bus|bus_|_link|link_|_stream|stream_|_channel|channel_|_probe|probe_|_port|port_|_bfm|bfm_|_pm|pm_|_ps|ps_)\w*)\b'
     words_iter = re.finditer(harvest_pattern, masked, re.IGNORECASE)
     
     for w1_m in words_iter:
@@ -2011,6 +2031,8 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
         iface_types.add(_im.group(1))
     for _im in re.finditer(rb'\b([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s+[A-Za-z_]\w*', masked):
         iface_types.add(_im.group(1))
+    if global_port_db:
+        iface_types.update(global_port_db.get('interface_types', ()))
     for _it in iface_types:
         for _im in re.finditer(rb'\b' + re.escape(_it) + rb'\b', masked):
             _j = _port_skip_ws(masked, _im.end())
@@ -2075,12 +2097,14 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
     # Types that are known to be data (not interfaces). Used to recognise
     # interface-typed ports whose type is declared in another file.
     _known_data_types = set(_std_decl_types)
-    for _tm in re.finditer(rb'\btypedef\b([^;]*);', masked):
+    for _tm in re.finditer(rb'\b(?:typedef|nettype)\b([^;]*);', masked):
         _ids = re.findall(rb'\b([A-Za-z_]\w*)\b', _tm.group(1))
         if _ids:
             _known_data_types.add(_ids[-1])
     for _cm in re.finditer(rb'\bclass\s+([A-Za-z_]\w*)', masked):
         _known_data_types.add(_cm.group(1))
+    if global_port_db:
+        _known_data_types.update(global_port_db.get('data_types', ()))
 
     def _record_unknown_instance(type_name, inst_name, pos):
         if not type_name or not inst_name:
@@ -2147,9 +2171,11 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
         rb'\s*\)'
     )
     for _cm in _conn_value_re.finditer(masked):
+        # Only the base identifier can be an interface instance. Adding the
+        # terminal modport token caused collisions such as an ordinary module
+        # instance named `frontend` being misclassified because another value
+        # ended in `.frontend`.
         _conn_value_idents.add(_cm.group(1))
-        if _cm.group(2):
-            _conn_value_idents.add(_cm.group(2))
 
     for _inst, _t in _unknown_inst_type.items():
         if _inst in _conn_value_idents:
@@ -2311,13 +2337,30 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
             continue
 
         if word1.startswith(b'`'):
-            pos = word1_end
+            # Industry wrappers often alias a module/cell type with a local
+            # object-like macro: `` `PIPE_REG u (...) ``. Resolve only the safe
+            # case where the macro body is one plain identifier; unresolved,
+            # function-like, or compound type macros remain untouched.
+            _macro_name = word1[1:]
+            _macro_def = _macro_defs.get(_macro_name)
+            if (_macro_def is not None and _macro_def[0] is None
+                    and re.fullmatch(rb'[A-Za-z_]\w*', _macro_def[1])):
+                clean_word1 = _macro_def[1]
+            else:
+                pos = word1_end
+                if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
+                continue
+        else:
+            clean_word1 = word1
+
+        if not re.match(rb'^[a-zA-Z_]\w*$', clean_word1):
+            pos = _safe_skip_to_semi(masked, word1_end, n)
             if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
             continue
 
-        clean_word1 = word1.lstrip(b'`')
-
-        if not re.match(rb'^[a-zA-Z_]\w*$', clean_word1):
+        # User-defined primitive terminals are positional and mandatory; an empty
+        # UDP instance is illegal. Port-connection removal targets modules, not UDPs.
+        if clean_word1 in local_primitive_names:
             pos = _safe_skip_to_semi(masked, word1_end, n)
             if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
             continue
@@ -2341,7 +2384,11 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
         # binds the interface's own clock/parameters. Emptying it silently kills the
         # interface (its clock floats) - so never touch an instance whose TYPE is an
         # interface type.
-        if iface_types and clean_word1 in iface_types:
+        if clean_word1 in iface_types or clean_word1 in inst_to_type:
+            # Marker-based harvesting also records cross-file interface types
+            # such as `tensor_stream`, `noc_link`, and `memory_channel`. Their
+            # constructor arguments (often clocks/resets) belong to the interface
+            # instance itself and must not be stripped as module data ports.
             pos = _safe_skip_to_semi(masked, word1_end, n)
             if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
             continue
@@ -2395,6 +2442,16 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
             if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
             continue
 
+        # Only apply partial-source-set safety after basic context checks have
+        # established that this token can begin an instantiation. Applying it
+        # earlier can mistake an attribute name for an unknown module type and
+        # skip the real instance that follows the attribute.
+        if (global_port_db is not None
+                and clean_word1 not in global_port_db.get('module_types', set())):
+            pos = _safe_skip_to_semi(masked, word1_end, n)
+            if pos <= failsafe_start_pos: pos = failsafe_start_pos + 1
+            continue
+
         curr = word1_end
         
         statement_modifications = []
@@ -2415,6 +2472,27 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                     if m_ident: curr = m_ident.end()
                 continue
                 
+            # Local macros are also commonly used for the complete parameter
+            # override between a module type and instance name:
+            # `` `CELL `PARAMS(32) u (...) ``. If its expansion starts with '#',
+            # skip the invocation structurally and continue to the instance name.
+            if masked[curr] == ord('`'):
+                _pm = re.match(rb'`([A-Za-z_]\w*)', masked[curr:])
+                if _pm:
+                    _pdef = _macro_defs.get(_pm.group(1))
+                    if _pdef is not None and _pdef[1].lstrip().startswith(b'#'):
+                        _pend = curr + _pm.end()
+                        _pend = _port_skip_ws(masked, _pend)
+                        if _pdef[0] is not None and _pend < n and masked[_pend] == LPAREN:
+                            _pclose = _port_skip_balanced(masked, _pend, LPAREN, RPAREN)
+                            if _pclose == -1:
+                                abort_statement = True
+                                break
+                            curr = _pclose + 1
+                        else:
+                            curr = _pend
+                        continue
+
             if masked[curr] == HASH:
                 curr_look = _port_skip_ws(masked, curr + 1)
                 if curr_look < n:
@@ -2574,6 +2652,77 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                         # be split: deleting it would drop every connection, interfaces
                         # included. Leave such an argument alone.
                         _macro_bundle = _has_top_level_comma(arg_check)
+                        _macro_bundle_has_interface = False
+                        _macro_bundle_has_wildcard = False
+                        _macro_bundle_kept_args = []
+                        _macro_bundle_parts = []
+                        _macro_bundle_part_count = 0
+                        _macro_bundle_replacement = None
+                        if _macro_bundle:
+                            # A locally defined macro can expand to several complete
+                            # connections. Remove the invocation when every expanded
+                            # connection is ordinary data; preserve it if any member
+                            # may carry an interface. Previously every bundle was kept,
+                            # so data-only macro bundles in generated GPU lanes escaped
+                            # removal entirely.
+                            _bundle_scope_iface = _get_scope_iface_vars(arg_start_idx) or set()
+                            for _ba in _split_top_args(arg_check):
+                                _ba = _ba.strip()
+                                _macro_bundle_part_count += 1
+                                if _ba == b'.*':
+                                    _macro_bundle_has_wildcard = True
+                                _bn = re.match(rb'^\.\s*(\\[^\s()]+|[A-Za-z_]\w*)', _ba)
+                                _bp = _bn.group(1) if _bn else b''
+                                _bo = _ba.find(b'(')
+                                _bc = _ba.rfind(b')')
+                                _bv = (_ba[_bo + 1:_bc].strip()
+                                       if _bo != -1 and _bc > _bo else _ba)
+                                _bd = _bv.rfind(b'.')
+                                _bb = (_bv[:_bd] if _bd != -1 else _bv).strip()
+                                _bt = (_bv[_bd + 1:] if _bd != -1 else _bv).strip()
+                                _bb = re.sub(rb'\[.*?\]', b'', _bb).strip()
+                                _bt = re.sub(rb'\[.*?\]', b'', _bt).strip()
+                                _ba_is_interface = bool(
+                                    PORT_IF_RE.search(_bp.lower())
+                                    or _bb in inst_to_type or _bt in inst_to_type
+                                    or _bb in _bundle_scope_iface or _bt in _bundle_scope_iface
+                                    or _bp in mandatory_ref_ports.get(clean_word1, set())
+                                    or (_bd != -1 and PORT_IF_RE.search(_bt.lower()))
+                                )
+                                _macro_bundle_parts.append((
+                                    _ba, _ba_is_interface, _ba.startswith(b'.')
+                                ))
+                                if _ba_is_interface:
+                                    _macro_bundle_has_interface = True
+
+                            _positional_interface_indices = [
+                                _idx for _idx, (_text, _is_if, _is_named_part)
+                                in enumerate(_macro_bundle_parts)
+                                if _is_if and not _is_named_part
+                            ]
+                            if _positional_interface_indices:
+                                # Ordered arguments bind by index. Keep every ordered
+                                # value through the rightmost interface; only a trailing
+                                # ordinary run can be removed without rebinding it.
+                                _last_required = max(_positional_interface_indices)
+                                _macro_bundle_kept_args = [
+                                    _text for _idx, (_text, _is_if, _is_named_part)
+                                    in enumerate(_macro_bundle_parts)
+                                    if ((not _is_named_part and _idx <= _last_required)
+                                        or (_is_named_part and _is_if))
+                                ]
+                            else:
+                                _macro_bundle_kept_args = [
+                                    _text for _text, _is_if, _is_named_part
+                                    in _macro_bundle_parts if _is_if
+                                ]
+
+                            if (0 < len(_macro_bundle_kept_args)
+                                    < _macro_bundle_part_count):
+                                # Expand a mixed macro at its call site. Named data
+                                # members are removed independently; positional data is
+                                # removed only when doing so cannot shift an interface.
+                                _macro_bundle_replacement = b", ".join(_macro_bundle_kept_args)
 
                         # [BUGFIX] ordered (positional) vs named connection.
                         # `.*` and `.port` / `.port(...)` are named; a bare expression
@@ -2584,7 +2733,7 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                         if m_cast:
                             arg_check = m_cast.group(1).strip()
                                 
-                        m_named = re.match(rb'^\.\s*([a-zA-Z_]\w*)', arg_check)
+                        m_named = re.match(rb'^\.\s*(\\[^\s()]+|[a-zA-Z_]\w*)', arg_check)
                         if m_named:
                             is_named = True
                             port_name = m_named.group(1)
@@ -2626,25 +2775,41 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                                     if not any(op in terminal_clean for op in b'+-*/&|^~?!'):
                                         is_interface = True
                             else:
-                                if PORT_IF_RE.search(terminal_lower):
-                                    if base_clean in inst_to_type:
-                                        is_interface = True
-                                    else:
-                                        # [BUGFIX] hierarchical / dotted value such as
-                                        # `top_env.agent_h.vif_h`: the terminal name looks like
-                                        # an interface, but the prefix is a hierarchy path, not a
-                                        # known local interface instance. Being wrong here DISCONNECTS
-                                        # a live interface (illegal), so stay conservative and keep it.
-                                        is_interface = True
+                                # Any dotted selection from a positively identified
+                                # interface instance can be a user-defined modport. Do not
+                                # depend on a finite role-name vocabulary (`dispatch`,
+                                # `cache_side`, and future project-specific names are legal).
+                                # This intentionally favors compile safety: a scalar member
+                                # selected from an interface may remain connected when the
+                                # formal port type is unavailable in this source file.
+                                if base_clean in inst_to_type:
+                                    is_interface = True
+                                elif PORT_IF_RE.search(terminal_lower):
+                                    # Hierarchical / dotted value such as
+                                    # `top_env.agent_h.vif_h`: the terminal name looks like
+                                    # an interface, but the prefix is a hierarchy path, not a
+                                    # known local interface instance. Being wrong here disconnects
+                                    # a live interface (illegal), so stay conservative and keep it.
+                                    is_interface = True
                                         
                         _scope_vars = _get_scope_vars(arg_start_idx)
-                        if _scope_vars and (base_clean in _scope_vars or terminal_clean in _scope_vars):
+                        # For dotted values, the terminal token can be a modport name
+                        # such as `master` / `slave`. Header harvesting also sees those
+                        # tokens and may put them in the standard-name set; allowing that
+                        # to veto interface evidence disconnects generated interface arrays
+                        # such as `.mem_port(lane_mem[g].master)`. Only the base object can
+                        # prove that a dotted expression is an ordinary data variable.
+                        if _scope_vars and (
+                            base_clean in _scope_vars
+                            or (last_dot == -1 and terminal_clean in _scope_vars)
+                        ):
                             is_interface = False
 
                         # [BUGFIX] a macro invocation whose definition is not in this file
                         # cannot be resolved (no preprocessor run): keep the connection
                         # rather than risk disconnecting an interface port (illegal).
-                        if _unresolved_macro or _wildcard_arg or _macro_bundle:
+                        if (_unresolved_macro or _wildcard_arg
+                                or (_macro_bundle and _macro_bundle_has_interface)):
                             is_interface = True
 
                         # [BUGFIX] a value that IS an interface-typed port of this very
@@ -2652,6 +2817,13 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                         # This must win over the standard-datatype shield above.
                         _scope_iface = _get_scope_iface_vars(arg_start_idx)
                         if _scope_iface and (base_clean in _scope_iface or terminal_clean in _scope_iface):
+                            is_interface = True
+
+                        # ANSI module `ref` formals are mandatory and cannot be
+                        # left unconnected. Preserve named connections when the
+                        # instantiated module declaration is visible in this file.
+                        if (is_named and port_name
+                                in mandatory_ref_ports.get(clean_word1, set())):
                             is_interface = True
                                     
                         curr_look = arg_end_idx
@@ -2671,13 +2843,42 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                             'is_deleted': not is_interface,
                             'trail_comma': trail_comma_idx,
                             'conn_val': conn_val,
-                            'is_positional': is_positional
+                            'is_positional': is_positional,
+                            'replacement': _macro_bundle_replacement,
+                            # Any wildcard makes the effective connection set depend
+                            # on every other explicit member and on local signal names.
+                            # Mandatory refs hidden in a bundle are similarly unsafe to
+                            # filter positionally; protect the complete instance.
+                            'protect_instance': (
+                                _wildcard_arg or _macro_bundle_has_wildcard
+                                or (_macro_bundle and bool(
+                                    mandatory_ref_ports.get(clean_word1)
+                                    or mandatory_ref_positions.get(clean_word1)
+                                ))
+                            )
                         })
                         
                         if trail_comma_idx != -1:
                             arg_i = trail_comma_idx + 1
                         else:
                             arg_i = arg_end_idx + 1
+
+                    # `.*` is resolved together with all explicit members. Removing
+                    # an override can make the wildcard search for a nonexistent or
+                    # differently named local signal. If wildcard/ref bundle evidence
+                    # appears anywhere, leave this complete instance untouched.
+                    if any(_p.get('protect_instance') for _p in ports):
+                        for _p in ports:
+                            _p['is_deleted'] = False
+                            _p['replacement'] = None
+
+                    # Mandatory positional `ref` formals must survive even when
+                    # their declaration is in another source file.
+                    _mandatory_positions = mandatory_ref_positions.get(clean_word1, set())
+                    for _actual_index, _actual in enumerate(ports):
+                        if (_actual.get('is_positional')
+                                and _actual_index in _mandatory_positions):
+                            _actual['is_deleted'] = False
 
                     # =====================================================
                     # [!] POSITIONAL CONNECTION SAFETY
@@ -2701,6 +2902,9 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                             _p['is_deleted'] = False
 
                     port_modifications = []
+                    for p in ports:
+                        if p.get('replacement') is not None and not p['is_deleted']:
+                            port_modifications.append((p['start'], p['end'], p['replacement']))
                     
                     for p in ports:
                         if p['is_deleted'] and p['conn_val']:
@@ -3083,7 +3287,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
     modifications = []
 
     # Expanded Lexicons
-    if_kws = [b'_if', b'if_', b'vif', b'_vif', b'vif_', b'_ifc', b'ifc_',b'_intf', b'intf_', b'_interface', b'interface_', b'_io', b'io_', b'_bus', b'bus_']
+    if_kws = [b'_if', b'if_', b'vif', b'_vif', b'vif_', b'_ifc', b'ifc_',b'_intf', b'intf_', b'_interface', b'interface_', b'_io', b'io_', b'_bus', b'bus_', b'_link', b'link_', b'_stream', b'stream_', b'_channel', b'channel_']
     mp_kws = [b'_mp', b'mp_', b'master', b'slave', b'mst', b'slv', b'modport']
 
     SV_RESERVED_KWS = frozenset([
@@ -3189,7 +3393,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
     # =========================================================================
     # 1. THE ULTIMATE INTERFACE HARVESTER (10x OPTIMIZED)
     # =========================================================================
-    harvest_pattern = rb'\b([a-zA-Z_]\w*(?:_if|if_|vif|_ifc|ifc_|_intf|intf_|interface|_io|io_|_bus|bus_)\w*)\b'
+    harvest_pattern = rb'\b([a-zA-Z_]\w*(?:_if|if_|vif|_ifc|ifc_|_intf|intf_|interface|_io|io_|_bus|bus_|_link|link_|_stream|stream_|_channel|channel_)\w*)\b'
     words_iter = re.finditer(harvest_pattern, masked, re.IGNORECASE)
 
     for w1_m in words_iter:
@@ -3368,7 +3572,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
     # 3. THE TARGETED INTERFACE PORT REMOVER (DUT ISOLATION)
     # =========================================================================
     port_re = re.compile(rb'([,\(]\s*)\.\s*([a-zA-Z_]\w*)\b')
-    IF_KW_RE = re.compile(rb'(?:^|_)(?:if|mp|port|bus|io|master|slave|mst|slv|modport)(?:_|$)|vif|intf|interface', re.IGNORECASE)
+    IF_KW_RE = re.compile(rb'(?:^|_)(?:if|mp|port|bus|io|master|slave|mst|slv|modport|link|channel|stream|source|sink|producer|consumer|initiator|target|requester|responder|controller|peripheral|monitor|host|device|tx|rx|transmitter|receiver|ingress|egress|client|server|upstream|downstream|frontend|backend|agent|home|snoop|command|completion)(?:_|$)|vif|intf|interface', re.IGNORECASE)
 
     pos = 0
     while pos < n:
@@ -3518,6 +3722,143 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
     return _apply_ranges(code, masked, modifications)
 
 
+def _build_port_safety_db(file_paths):
+    """Collect cross-file constructs whose terminals cannot legally be emptied.
+
+    Returns a small pickle-safe database for worker processes. This is intentionally
+    syntax-lightweight and only records ANSI `ref` formal names and UDP type names.
+    """
+    ref_ports = {}
+    primitive_names = set()
+    data_types = set()
+    interface_types = set()
+    module_types = set()
+    ref_positions = {}
+
+    def _skip_ws(text, pos):
+        while pos < len(text) and text[pos] in b' \t\r\n\x0b\x0c':
+            pos += 1
+        return pos
+
+    def _balanced(text, pos, open_byte=ord('('), close_byte=ord(')')):
+        if pos >= len(text) or text[pos] != open_byte:
+            return -1
+        depth = 0
+        for idx in range(pos, len(text)):
+            if text[idx] == open_byte:
+                depth += 1
+            elif text[idx] == close_byte:
+                depth -= 1
+                if depth == 0:
+                    return idx
+        return -1
+
+    def _split_commas(text):
+        parts, start, depth = [], 0, 0
+        for idx, value in enumerate(text):
+            if value in b'([{':
+                depth += 1
+            elif value in b')]}':
+                depth -= 1
+            elif value == ord(',') and depth == 0:
+                parts.append(text[start:idx])
+                start = idx + 1
+        parts.append(text[start:])
+        return parts
+
+    for file_path in file_paths:
+        try:
+            if not str(file_path).lower().endswith(('.v', '.sv', '.vh', '.svh', '.sva', '.vl', '.inc')):
+                continue
+            with open(file_path, 'rb') as source_file:
+                code = source_file.read()
+            if b'\x00' in code[:8192]:
+                continue
+            masked = mask_unwanted_structures(code)
+        except (OSError, MemoryError):
+            continue
+
+        primitive_names.update(re.findall(
+            rb'\bprimitive\s+([A-Za-z_]\w*)', masked
+        ))
+        interface_types.update(re.findall(
+            rb'\binterface\s+([A-Za-z_]\w*)', masked
+        ))
+        module_types.update(re.findall(
+            rb'\b(?:module|macromodule)\s+([A-Za-z_]\w*)', masked
+        ))
+        for type_decl in re.finditer(rb'\b(?:typedef|nettype)\b([^;]*);', masked):
+            type_ids = re.findall(rb'\b([A-Za-z_]\w*)\b', type_decl.group(1))
+            if type_ids:
+                data_types.add(type_ids[-1])
+        data_types.update(re.findall(rb'\bclass\s+([A-Za-z_]\w*)', masked))
+
+        for header in re.finditer(rb'\b(?:module|macromodule)\s+([A-Za-z_]\w*)', masked):
+            module_name = header.group(1)
+            pos = _skip_ws(masked, header.end())
+            if pos < len(masked) and masked[pos] == ord('#'):
+                pos = _skip_ws(masked, pos + 1)
+                end_params = _balanced(masked, pos)
+                if end_params == -1:
+                    continue
+                pos = _skip_ws(masked, end_params + 1)
+            if pos >= len(masked) or masked[pos] != ord('('):
+                continue
+            end_ports = _balanced(masked, pos)
+            if end_ports == -1:
+                continue
+
+            _formal_parts = _split_commas(masked[pos + 1:end_ports])
+            _formal_names = []
+            for _part in _formal_parts:
+                _part_ids = re.findall(rb'(?:\\[^\s,()]+|[A-Za-z_]\w*)', _part)
+                _formal_names.append(_part_ids[-1] if _part_ids else None)
+
+            active_ref = False
+            found = set()
+            for formal_index, formal in enumerate(_formal_parts):
+                if re.search(rb'\bref\b', formal):
+                    active_ref = True
+                elif re.search(rb'\b(?:input|output|inout)\b', formal):
+                    active_ref = False
+                if active_ref:
+                    identifiers = re.findall(
+                        rb'(?:\\[^\s,()]+|[A-Za-z_]\w*)', formal
+                    )
+                    if identifiers:
+                        found.add(identifiers[-1])
+                        ref_positions.setdefault(module_name, set()).add(formal_index)
+
+            # Legacy non-ANSI form: `module m(state, data); ref var logic state;`
+            # The direction/type appears in the body rather than the header.
+            header_semi = masked.find(b';', end_ports)
+            endmodule_match = (re.search(rb'\bendmodule\b', masked[header_semi + 1:])
+                               if header_semi != -1 else None)
+            if header_semi != -1 and endmodule_match:
+                body_end = header_semi + 1 + endmodule_match.start()
+                body = masked[header_semi + 1:body_end]
+                for ref_decl in re.finditer(rb'\bref\b([^;]*);', body):
+                    declared = set(re.findall(
+                        rb'(?:\\[^\s,;()]+|[A-Za-z_]\w*)', ref_decl.group(1)
+                    ))
+                    for formal_index, formal_name in enumerate(_formal_names):
+                        if formal_name is not None and formal_name in declared:
+                            found.add(formal_name)
+                            ref_positions.setdefault(module_name, set()).add(formal_index)
+
+            if found:
+                ref_ports.setdefault(module_name, set()).update(found)
+
+    return {
+        'ref_ports': ref_ports,
+        'primitive_names': primitive_names,
+        'data_types': data_types,
+        'interface_types': interface_types,
+        'module_types': module_types,
+        'ref_positions': ref_positions,
+    }
+
+
 def process_code(code: bytes, args):
     changed = False
     needs_construct_removal = (
@@ -3551,7 +3892,10 @@ def process_code(code: bytes, args):
         del masked
 
     if args.remove_port_connection > 0:
-        code, port_changed = remove_top_n_port_connections(code, args.remove_port_connection, ctx)
+        code, port_changed = remove_top_n_port_connections(
+            code, args.remove_port_connection, ctx,
+            getattr(args, 'port_safety_db', None)
+        )
         changed = changed or port_changed
 
 
@@ -4343,6 +4687,22 @@ def main():
                   f"means CPU parallelism won't help much for these specific files. If you have more RAM "
                   f"available than the auto-detected budget assumes, raise --max-inflight-bytes explicitly. "
                   f"Total dataset size: ~{total_dataset_bytes/1024**3:.2f}GB across {total_files} matched files.\n")
+
+    # Build a small whole-file-set safety database before worker dispatch. ANSI
+    # `ref` formals and UDP terminals are mandatory, so definitions in a different
+    # source file must still be visible while transforming an instantiation.
+    args.port_safety_db = None
+    if args.remove_port_connection > 0:
+        if matched_entries is not None:
+            _safety_paths = [
+                file_path for file_path, _file_size in matched_entries
+            ]
+        else:
+            # `--no-count` skips statistics, but semantic safety still requires a
+            # lightweight path scan so cross-file ref/UDP definitions are known.
+            _safety_paths = list(iter_verilog_files(args.input_path, target_exts))
+        args.port_safety_db = _build_port_safety_db(_safety_paths)
+        del _safety_paths
 
     if matched_entries is not None:
         file_iter = iter(matched_entries)
