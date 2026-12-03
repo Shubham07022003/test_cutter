@@ -2032,6 +2032,132 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                 inst_to_type.add(_im.group(0))
 
     # =========================================================================
+    # [BUGFIX] CROSS-FILE / UNMARKED INTERFACE INSTANCE RECOVERY
+    # A file may instantiate an interface whose type is declared in another
+    # file and whose name has no marker token (e.g. `my_channel axi();`).
+    # Such an instance is invisible to the marker harvester above, so a
+    # connection like `.sif(axi)` would be mistaken for data and deleted,
+    # leaving an interface port unconnected (compile error).
+    #
+    # An instance name used as a *whole* port-connection value cannot legally
+    # be a module instance, so it is an interface (or a net, which the
+    # standard-datatype shield already knows). Recover those types here.
+    # =========================================================================
+    _local_module_names = set()
+    for _mm in re.finditer(rb'\b(?:module|macromodule)\s+([A-Za-z_]\w*)', masked):
+        _local_module_names.add(_mm.group(1))
+
+    _std_decl_types = frozenset([
+        b'input', b'output', b'inout', b'wire', b'tri', b'tri0', b'tri1',
+        b'triand', b'trior', b'trireg', b'supply0', b'supply1', b'wand',
+        b'wor', b'reg', b'logic', b'bit', b'byte', b'shortint', b'int',
+        b'longint', b'integer', b'time', b'real', b'shortreal', b'string',
+        b'event', b'genvar', b'parameter', b'localparam', b'typedef',
+        b'virtual', b'const', b'static', b'automatic', b'signed', b'unsigned',
+        b'var', b'type', b'void', b'enum', b'struct', b'union', b'class',
+        b'function', b'task', b'module', b'macromodule', b'interface',
+        b'package', b'program', b'checker', b'primitive', b'config',
+        b'covergroup', b'property', b'sequence', b'clocking', b'import',
+        b'export', b'bind', b'assign', b'always', b'always_ff',
+        b'always_comb', b'always_latch', b'initial', b'final', b'generate',
+        b'if', b'else', b'for', b'foreach', b'while', b'do', b'case',
+        b'return', b'begin', b'end', b'fork', b'join', b'join_any',
+        b'join_none', b'assert', b'assume', b'cover', b'expect', b'restrict',
+        b'wait', b'disable', b'new', b'extends', b'implements', b'pure',
+        b'local', b'protected', b'rand', b'randc', b'constraint', b'with',
+        b'inside', b'dist', b'let', b'matches', b'tagged', b'extern',
+        b'context', b'iff', b'default', b'design', b'instance', b'cell',
+        b'liblist', b'use', b'showcancelled', b'noshowcancelled',
+        b'pulsestyle_onevent', b'pulsestyle_ondetect', b'specify',
+        b'endspecify', b'table', b'endtable', b'defparam', b'specparam'
+    ])
+
+    # Types that are known to be data (not interfaces). Used to recognise
+    # interface-typed ports whose type is declared in another file.
+    _known_data_types = set(_std_decl_types)
+    for _tm in re.finditer(rb'\btypedef\b([^;]*);', masked):
+        _ids = re.findall(rb'\b([A-Za-z_]\w*)\b', _tm.group(1))
+        if _ids:
+            _known_data_types.add(_ids[-1])
+    for _cm in re.finditer(rb'\bclass\s+([A-Za-z_]\w*)', masked):
+        _known_data_types.add(_cm.group(1))
+
+    def _record_unknown_instance(type_name, inst_name, pos):
+        if not type_name or not inst_name:
+            return
+        if type_name in SV_RESERVED_KWS or type_name in _std_decl_types:
+            return
+        if type_name in _local_module_names or type_name in iface_types:
+            return
+        # Only declarations at module scope (not procedural code).
+        if module_scopes and not any(_s <= pos < _e for _s, _e, _vs, _iv in module_scopes):
+            return
+        _unknown_inst_type[inst_name] = type_name
+
+    _unknown_inst_type = {}
+
+    def _skip_array_dims(pos):
+        while True:
+            pos = _port_skip_ws(masked, pos)
+            if pos < n and masked[pos] == LBRACKET:
+                _e2 = _port_skip_balanced(masked, pos, LBRACKET, RBRACKET)
+                if _e2 == -1:
+                    return -1
+                pos = _e2 + 1
+            else:
+                return pos
+
+    for _dm in re.finditer(rb'\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)', masked):
+        _t, _inst = _dm.group(1), _dm.group(2)
+        if _t in SV_RESERVED_KWS or _t in _std_decl_types:
+            continue
+        if _t in _local_module_names or _t in iface_types:
+            continue
+        _p = _skip_array_dims(_dm.end())
+        if _p != -1 and _p < n and masked[_p] == LPAREN:
+            _record_unknown_instance(_t, _inst, _dm.start())
+
+    # Parameterised instances: `type #(...) inst ... (`
+    for _dm in re.finditer(rb'\b([A-Za-z_]\w*)\s*#\s*\(', masked):
+        _t = _dm.group(1)
+        if _t in SV_RESERVED_KWS or _t in _std_decl_types:
+            continue
+        if _t in _local_module_names or _t in iface_types:
+            continue
+        _hp = masked.find(b'(', _dm.start(), _dm.end())
+        _ep = _port_skip_balanced(masked, _hp, LPAREN, RPAREN) if _hp != -1 else -1
+        if _ep == -1:
+            continue
+        _p = _port_skip_ws(masked, _ep + 1)
+        _im = IDENT_AT_POS_RE.match(masked, _p)
+        if not _im:
+            continue
+        _p = _skip_array_dims(_im.end())
+        if _p != -1 and _p < n and masked[_p] == LPAREN:
+            _record_unknown_instance(_t, _im.group(0), _dm.start())
+
+    # Identifiers used as a complete port-connection value: `.port(ident)`,
+    # `.port(ident[idx])`, `.port(ident.modport)`, `.port(ident[idx].modport)`.
+    _conn_value_idents = set()
+    _conn_value_re = re.compile(
+        rb'\.\s*[A-Za-z_]\w*\s*\(\s*'
+        rb'([A-Za-z_]\w*)'
+        rb'(?:\s*\[[^\]]*\]\s*)*'
+        rb'(?:\.\s*([A-Za-z_]\w*))?'
+        rb'\s*\)'
+    )
+    for _cm in _conn_value_re.finditer(masked):
+        _conn_value_idents.add(_cm.group(1))
+        if _cm.group(2):
+            _conn_value_idents.add(_cm.group(2))
+
+    for _inst, _t in _unknown_inst_type.items():
+        if _inst in _conn_value_idents:
+            iface_types.add(_t)
+            inst_to_type.add(_t)
+            inst_to_type.add(_inst)
+
+    # =========================================================================
     # [!] PHASE 0.5: STANDARD DATATYPE SHIELD
     # =========================================================================
     tmp_clean = bytearray(masked)
@@ -2101,7 +2227,8 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                     for _tm in re.finditer(rb'\b([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s+([A-Za-z_]\w*)', ports_text):
                         _iface_port_names.add(_tm.group(2))
                     for _tm in re.finditer(rb'\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)', ports_text):
-                        if _tm.group(1) in iface_types:
+                        _pt = _tm.group(1)
+                        if _pt in iface_types or (_pt not in _known_data_types and _pt not in SV_RESERVED_KWS):
                             _iface_port_names.add(_tm.group(2))
                     for ident in re.finditer(rb'\b[a-zA-Z_]\w*\b', ports_text):
                         if ident.group(0) not in _iface_port_names:
@@ -2115,6 +2242,33 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
                 curr += 1
 
     # =========================================================================
+
+    # =========================================================================
+    # [BUGFIX] NON-ANSI INTERFACE PORT DECLARATIONS
+    # In a non-ANSI module the interface type appears in the body, e.g.
+    #   module top(sif);
+    #     my_channel sif;
+    # Such a port is not in the header port list, so the standard-datatype
+    # shield would treat `sif` as data and delete `.child(sif)`. Recover
+    # unknown-type declarations (interface types are not defined in this
+    # file) as interface evidence for the enclosing module scope.
+    # =========================================================================
+    for _ms, _me, _vset, _ivset in module_scopes:
+        _body = masked[_ms:_me]
+        for _dm in re.finditer(
+            rb'\b([A-Za-z_]\w*)\s+'
+            rb'([A-Za-z_]\w*(?:\s*\[[^\]]*\])?'
+            rb'(?:\s*,\s*[A-Za-z_]\w*(?:\s*\[[^\]]*\])?)*)\s*;',
+            _body
+        ):
+            _typ = _dm.group(1)
+            if _typ not in iface_types and (
+                _typ in SV_RESERVED_KWS or _typ in _known_data_types
+                or _typ in _local_module_names
+            ):
+                continue
+            for _nm in re.finditer(rb'[A-Za-z_]\w*', _dm.group(2)):
+                _ivset.add(_nm.group(0))
 
     pos = 0
     modifications = []
@@ -2914,23 +3068,20 @@ def remove_top_n_port_connections(code: bytes, target_count: int, ctx: ParserCon
 import re
 
 def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext = None) -> bytes:
-    """Automatically hunts down interface ports, completely isolates DUT/UVM, and strictly relies on the Instance Database."""
+    """Automatically hunts down interface ports, completely isolates DUT/UVM, and strictly relies on the Instance Database.
+
+    [BUGFIX] The instance database is keyed by (enclosing scope, instance name)
+    and dummy clones are injected into the *same* scope that uses them.  The
+    previous global name-keyed database injected every clone at one file-wide
+    location, so any multi-module file that used interface connections in more
+    than one module produced undeclared-identifier compile errors.
+    """
     if ctx is None:
         ctx = ParserContext(code)
-        
+
     protected_ranges = _find_procedural_ranges(code, masked, ctx)
     modifications = []
-    
-    # Harvester Databases
-    inst_to_type = {}
-    inst_to_params = {}
-    inst_to_ports = {}
-    inst_to_array = {}
-    inst_to_pos = {}  # Tracks the exact byte position of the interface in the file
-    
-    uvm_insts_needed = set()
-    dut_insts_needed = set()
-    
+
     # Expanded Lexicons
     if_kws = [b'_if', b'if_', b'vif', b'_vif', b'vif_', b'_ifc', b'ifc_',b'_intf', b'intf_', b'_interface', b'interface_', b'_io', b'io_', b'_bus', b'bus_']
     mp_kws = [b'_mp', b'mp_', b'master', b'slave', b'mst', b'slv', b'modport']
@@ -2940,7 +3091,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
         b'package', b'class', b'covergroup', b'sequence', b'property', 
         b'clocking', b'function', b'task', b'always', b'always_ff', 
         b'always_comb', b'always_latch', b'initial', b'final', b'assign',
-        b'localparam', b'parameter', b'typedef', b'import', b'export',
+        b'localparam', b'parameter', b'typedef', b'import', b'export', 
         b'bind', b'extends', b'implements', b'virtual', b'pure', b'logic',
         b'reg', b'wire', b'bit', b'byte', b'int', b'integer', b'longint',
         b'shortint', b'time', b'real', b'realtime', b'string', b'event',
@@ -2969,7 +3120,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
         b'call', b'apply', b'undefined', b'NaN', b'Infinity', b'module', b'exports', b'require', 
         b'define', b'arguments', b'setTimeout', b'setInterval', b'clearTimeout', b'clearInterval',
         b'infinite', b'steps', b'format', b'rotate', b'scale', b'translate', b'matrix', b'linear', 
-        b'ease', b'normal', b'bold', b'italic', b'solid', b'dashed', b'dotted', b'none', b'block', 
+        b'ease', b'normal', b'bold', b'italic', b'solid', b'dashed', b'dotted', b'none', b'block',
         b'inline', b'flex', b'grid', b'absolute', b'relative', b'fixed', b'transparent', b'inherit', 
         b'initial', b'unset', b'font', b'src', b'content', b'margin', b'padding', b'display', b'position',
         b'border', b'color', b'background', b'width', b'height', b'top', b'left', b'right', b'bottom',
@@ -3001,21 +3152,56 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
     n = len(masked)
 
     # =========================================================================
-    # 0. THE ULTIMATE INTERFACE HARVESTER (10x OPTIMIZED)
+    # 0. SCOPE MAP (module / interface / program / package ranges)
+    # Clones must live in the same scope as the connection that references them.
+    # =========================================================================
+    scope_ranges = []
+    _scope_re = re.compile(
+        rb'\b(module|macromodule|interface|program|package|'
+        rb'endmodule|endinterface|endprogram|endpackage)\b'
+    )
+    _scope_stack = []
+    for _sm in _scope_re.finditer(masked):
+        _w = _sm.group(1)
+        if _w in (b'module', b'macromodule', b'interface', b'program', b'package'):
+            _scope_stack.append((_w, _sm.start()))
+        else:
+            if _scope_stack:
+                _opener, _start = _scope_stack.pop()
+                scope_ranges.append((_start, _sm.end()))
+    while _scope_stack:
+        _opener, _start = _scope_stack.pop()
+        scope_ranges.append((_start, n))
+
+    def _scope_at(pos: int) -> int:
+        best = -1
+        best_span = None
+        for _i, (_s, _e) in enumerate(scope_ranges):
+            if _s <= pos < _e:
+                _span = _e - _s
+                if best_span is None or _span < best_span:
+                    best, best_span = _i, _span
+        return best
+
+    # Harvester Database: (scope_id, instance_name) -> info
+    inst_db = {}
+
+    # =========================================================================
+    # 1. THE ULTIMATE INTERFACE HARVESTER (10x OPTIMIZED)
     # =========================================================================
     harvest_pattern = rb'\b([a-zA-Z_]\w*(?:_if|if_|vif|_ifc|ifc_|_intf|intf_|interface|_io|io_|_bus|bus_)\w*)\b'
     words_iter = re.finditer(harvest_pattern, masked, re.IGNORECASE)
-    
+
     for w1_m in words_iter:
         w1 = w1_m.group(1)
         w1_lower = w1.lower()
         if w1_lower in SV_RESERVED_KWS:
             continue
-            
+
         if any(kw in w1_lower for kw in if_kws):
             curr = w1_m.end()
             curr = _port_skip_ws(masked, curr)
-            
+
             params_str = b""
             if curr < n and masked[curr] == ord('#'):
                 hash_pos = curr
@@ -3026,19 +3212,19 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
                     if p_end != -1:
                         params_str = code[hash_pos : p_end+1]
                         curr = _port_skip_ws(masked, p_end + 1)
-            
+
             while True:
                 curr = _port_skip_ws(masked, curr)
                 m_inst = INSTANCE_NAME_RE.match(masked, curr)
                 if not m_inst: break
-                
+
                 inst_name = m_inst.group(1)
-                
+
                 if inst_name.lower() in SV_RESERVED_KWS:
                     break
-                    
+
                 curr = m_inst.end()
-                
+
                 arr_dim = b""
                 array_skip_failed = False
                 while True:
@@ -3051,56 +3237,102 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
                         else: array_skip_failed = True; break
                     else: break
                 if array_skip_failed: break
-                
+
                 ports_str = b""
                 if curr < n and masked[curr] == ord('('):
                     p_end = _skip_balanced_parens(masked, curr)
                     if p_end != -1:
                         ports_str = code[curr : p_end+1]
                         curr = _port_skip_ws(masked, p_end + 1)
-                        
+
                 # =====================================================================
                 # [!] THE ANSI PORT FIX: 
                 # If there are no parentheses, it's an ANSI port or virtual interface. 
                 # We strictly exclude it from the database so it remains untouched!
                 # =====================================================================
                 if ports_str != b"":
-                    inst_to_type[inst_name] = w1
-                    inst_to_params[inst_name] = params_str
-                    inst_to_ports[inst_name] = ports_str
-                    inst_to_array[inst_name] = arr_dim
-                    inst_to_pos[inst_name] = curr
-                
+                    _scope = _scope_at(w1_m.start())
+                    inst_db[(_scope, inst_name)] = {
+                        'type': w1, 'params': params_str, 'ports': ports_str,
+                        'array': arr_dim, 'pos': curr,
+                    }
+
                 if curr < n and masked[curr] == ord(','):
                     curr = _port_skip_ws(masked, curr + 1)
                 else:
                     break
 
     # =========================================================================
-    # 1. THE UVM_CONFIG_DB REDIRECTOR (UVM ISOLATION)
+    # 1b. INTERFACE TYPES DEFINED IN THIS FILE (name has no marker token)
     # =========================================================================
+    iface_types = set()
+    for _im in re.finditer(rb'\binterface\s+([A-Za-z_]\w*)', masked):
+        iface_types.add(_im.group(1))
+    for _it in iface_types:
+        for _im in re.finditer(rb'\b' + re.escape(_it) + rb'\b', masked):
+            _j = _port_skip_ws(masked, _im.end())
+            if _j < n and masked[_j] == ord('#'):
+                _j = _port_skip_ws(masked, _j + 1)
+                if _j < n and masked[_j] == ord('('):
+                    _e = _skip_balanced_parens(masked, _j)
+                    if _e == -1: continue
+                    _j = _port_skip_ws(masked, _e + 1)
+            _mnm = INSTANCE_NAME_RE.match(masked, _j)
+            if not _mnm: continue
+            _inst_name = _mnm.group(1)
+            if _inst_name.lower() in SV_RESERVED_KWS: continue
+            _k = _port_skip_ws(masked, _mnm.end())
+            _arr = b""
+            while _k < n and masked[_k] == ord('['):
+                _e = _skip_balanced_parens(masked, _k, ord('['), ord(']'))
+                if _e == -1: break
+                _arr += code[_k:_e+1]
+                _k = _port_skip_ws(masked, _e + 1)
+            if _k < n and masked[_k] == ord('('):
+                _pe = _skip_balanced_parens(masked, _k)
+                if _pe == -1: continue
+                _scope = _scope_at(_im.start())
+                inst_db[(_scope, _inst_name)] = {
+                    'type': _it, 'params': b'', 'ports': code[_k:_pe+1],
+                    'array': _arr, 'pos': _port_skip_ws(masked, _pe + 1),
+                }
+
+    # =========================================================================
+    # 2. THE UVM_CONFIG_DB REDIRECTOR (UVM ISOLATION)
+    # =========================================================================
+    clones_by_scope = {}
+    clone_kinds = {}
+
+    def _need_clone(scope_id, inst_name, kind):
+        info = inst_db.get((scope_id, inst_name))
+        if info is None:
+            return False
+        clones_by_scope.setdefault(scope_id, {})[inst_name] = info
+        clone_kinds.setdefault((scope_id, inst_name), set()).add(kind)
+        return True
+
     uvm_re = re.compile(
         rb'(\buvm_config_db\s*#\s*\(\s*virtual\s+)'   
         rb'([a-zA-Z_][a-zA-Z0-9_\.]*)'                
         rb'(\s*\)\s*::\s*set\s*)'                     
     )
-    
+
     pos = 0
     while pos < n:
         m = uvm_re.search(masked, pos)
         if not m: break
-            
+
         open_paren = masked.find(b'(', m.end())
         if open_paren != -1:
             close_paren = _skip_balanced_parens(masked, open_paren)
             if close_paren != -1:
                 arg_start = open_paren + 1
                 arg_end = close_paren
-                
+
                 depth = 0
                 in_string = False
                 last_comma_idx = -1
-                
+
                 i = arg_start
                 while i < arg_end:
                     c = masked[i]
@@ -3111,57 +3343,57 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
                         elif c in (ord(')'), ord(']'), ord('}')): depth -= 1
                         elif c == ord(',') and depth == 0: last_comma_idx = i
                     i += 1
-                
+
                 if last_comma_idx != -1:
                     if_inst = code[last_comma_idx + 1 : arg_end].strip()
                     if_inst_clean = re.sub(rb'\[.*?\]', b'', if_inst).strip()
-                    
+                    _scope = _scope_at(m.start())
+
                     # =====================================================================
                     # [!] THE DATABASE GATEKEEPER:
                     # We only redirect the UVM connection if the interface is in the database!
                     # =====================================================================
-                    if if_inst_clean in inst_to_type:
-                        uvm_insts_needed.add(if_inst_clean)
+                    if ( _scope, if_inst_clean ) in inst_db:
+                        _need_clone(_scope, if_inst_clean, 'uvm')
                         dummy_name = if_inst.replace(if_inst_clean, b"dummy_uvm_plug_" + if_inst_clean, 1)
-                        
+
                         prefix = code[m.start() : last_comma_idx + 1]
                         redirected_statement = prefix + b" " + dummy_name + b" /* " + if_inst + b" */)"
                         modifications.append((m.start(), close_paren + 1, redirected_statement))
-                    
             pos = close_paren + 1 if close_paren != -1 else m.end()
         else:
             pos = m.end()
 
     # =========================================================================
-    # 2. THE TARGETED INTERFACE PORT REMOVER (DUT ISOLATION)
+    # 3. THE TARGETED INTERFACE PORT REMOVER (DUT ISOLATION)
     # =========================================================================
     port_re = re.compile(rb'([,\(]\s*)\.\s*([a-zA-Z_]\w*)\b')
-    IF_KW_RE = re.compile(rb'(?:^|_)(?:if|mp|port|bus|io)(?:_|$)|vif|intf|interface', re.IGNORECASE)
-    
+    IF_KW_RE = re.compile(rb'(?:^|_)(?:if|mp|port|bus|io|master|slave|mst|slv|modport)(?:_|$)|vif|intf|interface', re.IGNORECASE)
+
     pos = 0
     while pos < n:
         m = port_re.search(masked, pos)
         if not m: break
-            
+
         port_name = m.group(2)
         abs_end = m.end()
         match_start = m.start()
-        
+
         in_protected = False
         for p_start, p_end in protected_ranges:
             if p_start <= abs_end < p_end:
                 pos = p_end
                 in_protected = True
                 break
-                
+
         if in_protected: continue
-            
+
         depth = 0
         i = match_start
         if masked[i] == ord('('):
             depth = 1
             i -= 1
-            
+
         while i >= 0:
             c = masked[i]
             if c == ord(')'): depth += 1
@@ -3169,7 +3401,7 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
                 if depth == 0: break
                 depth -= 1
             i -= 1
-            
+
         is_interface_inst = False
         if i >= 0:
             prefix_chunk = masked[max(0, i-100):i]
@@ -3178,122 +3410,112 @@ def auto_remove_interface_ports(code: bytes, masked: bytes, ctx: ParserContext =
                 if any(kw in w.lower() for kw in if_kws):
                     is_interface_inst = True
                     break
-                    
+
         if is_interface_inst:
             pos = abs_end
             continue
-            
+
         curr = abs_end
         while curr < n and masked[curr] in b' \t\n\r\x0b\x0c':
             curr += 1
-            
+
         if curr < n and masked[curr] == ord('('):
             end_paren = _skip_balanced_parens(masked, curr)
             if end_paren != -1:
                 signal_content = code[curr+1 : end_paren]
                 mapped_val = signal_content.strip()
-                
+
                 if mapped_val.startswith(b'(*'):
                     attr_end = mapped_val.find(b'*)')
                     if attr_end != -1: mapped_val = mapped_val[attr_end+2:].strip()
-                        
+
                 last_dot = mapped_val.rfind(b'.')
                 base_val = mapped_val[:last_dot].strip() if last_dot != -1 else mapped_val
                 terminal_val = mapped_val[last_dot+1:].strip() if last_dot != -1 else mapped_val
                 base_clean = re.sub(rb'\[.*?\]', b'', base_val).strip()
 
                 dummy_name = None
-                
+                _scope = _scope_at(match_start)
+
                 # =====================================================================
-                # STRICT DATABASE VERIFICATION
+                # STRICT DATABASE VERIFICATION (scope-aware)
                 # =====================================================================
-                if base_clean in inst_to_type:
+                if (_scope, base_clean) in inst_db:
                     if last_dot != -1:
                         terminal_lower = terminal_val.lower()
                         port_lower = port_name.lower()
                         is_modport_or_if = IF_KW_RE.search(terminal_lower) or IF_KW_RE.search(port_lower)
-                        
+
                         if is_modport_or_if:
-                            dut_insts_needed.add(base_clean)
-                            dummy_name = base_val.replace(base_clean, b"dummy_dut_plug_" + base_clean, 1) + b"." + terminal_val
+                            if _need_clone(_scope, base_clean, 'dut'):
+                                dummy_name = base_val.replace(base_clean, b"dummy_dut_plug_" + base_clean, 1) + b"." + terminal_val
                     else:
-                        dut_insts_needed.add(base_clean)
-                        dummy_name = base_val.replace(base_clean, b"dummy_dut_plug_" + base_clean, 1)
-                    
+                        if _need_clone(_scope, base_clean, 'dut'):
+                            dummy_name = base_val.replace(base_clean, b"dummy_dut_plug_" + base_clean, 1)
+
                 if dummy_name:
                     if not any(op in terminal_val for op in b'{}+-*/&|^~?!'):
                         modifications.append((curr + 1, end_paren, dummy_name))
-                    
+
             pos = end_paren + 1 if end_paren != -1 else abs_end
             continue
-            
+
         pos = abs_end
 
     # =========================================================================
-    # 3. AUTO-INJECT THE TEST CUTTER DEFINITIONS (INSTANCE CLONING)
+    # 4. AUTO-INJECT THE TEST CUTTER DEFINITIONS (INSTANCE CLONING)
+    # One injection block per scope, placed after the last cloned interface
+    # instance declared in that scope.
     # =========================================================================
-    all_insts = uvm_insts_needed.union(dut_insts_needed)
-    
-    if all_insts:
+    for _scope, _clones in clones_by_scope.items():
+        if not _clones:
+            continue
+
         injection = b"\n  // --- AUTO-INJECTED TEST-CUTTER INTERFACES ---\n"
-        
-        for inst in all_insts:
-            t = inst_to_type.get(inst, b"")
-            prm = inst_to_params.get(inst, b"")
-            prt = inst_to_ports.get(inst, b"")
-            arr = inst_to_array.get(inst, b"")
-            
+
+        for inst, info in _clones.items():
+            t = info['type']
+            prm = info['params']
+            prt = info['ports']
+            arr = info['array']
+
             if prm: prm = b" " + prm
             if arr: arr = b" " + arr
             if prt: prt = b" " + prt
-            
-            if inst in uvm_insts_needed:
+
+            _kinds = clone_kinds.get((_scope, inst), set())
+            if 'uvm' in _kinds:
                 injection += b"  " + t + prm + b" dummy_uvm_plug_" + inst + arr + prt + b";\n"
-            if inst in dut_insts_needed:
+            if 'dut' in _kinds:
                 injection += b"  " + t + prm + b" dummy_dut_plug_" + inst + arr + prt + b";\n"
-                
+
         injection += b"  // ---------------------------------------------\n\n  "
-        
+
         max_pos = 0
-        for inst in all_insts:
-            pos_val = inst_to_pos.get(inst, 0)
-            if pos_val > max_pos:
-                max_pos = pos_val
-                
+        for info in _clones.values():
+            if info['pos'] > max_pos:
+                max_pos = info['pos']
+
         next_semi = masked.find(b';', max_pos)
-        
-        if next_semi != -1:
-            insert_loc = next_semi + 1
-        else:
-            initial_m = re.search(rb'\binitial\b', masked)
-            if initial_m: 
-                insert_loc = initial_m.start()
+
+        # Keep the injection inside the owning scope.
+        if _scope is not None and _scope >= 0:
+            _s, _e = scope_ranges[_scope]
+            if next_semi == -1 or next_semi >= _e:
+                _close = -1
+                for _kw in (b'endmodule', b'endinterface', b'endprogram', b'endpackage'):
+                    _p = masked.rfind(_kw, _s, _e)
+                    if _p > _close:
+                        _close = _p
+                insert_loc = _close if _close != -1 else _e
             else:
-                endmodule_m = re.search(rb'\bendmodule\b', masked)
-                insert_loc = endmodule_m.start() if endmodule_m else len(masked)
-                
+                insert_loc = next_semi + 1
+        else:
+            insert_loc = next_semi + 1 if next_semi != -1 else len(masked)
+
         modifications.append((insert_loc, insert_loc, injection))
-        
+
     return _apply_ranges(code, masked, modifications)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def process_code(code: bytes, args):
@@ -3333,7 +3555,7 @@ def process_code(code: bytes, args):
         changed = changed or port_changed
 
 
-    if getattr(args, 'remove_interfaces_port_connection', False):
+    if getattr(args, 'remove_interface_port_connection', False):
         # Generate a fresh mask in case previous steps altered the code
         fresh_mask = mask_unwanted_structures(code)
         new_code = auto_remove_interface_ports(code, fresh_mask)
